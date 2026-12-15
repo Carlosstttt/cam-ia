@@ -1,0 +1,18 @@
+# Entornos y dependencias
+venv/
+.venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.angular/
+dist/
+
+# Secretos y archivos locales
+.env
+*.log
+storage/images/*
+storage/videos/*
+storage/audio/*
+!storage/**/.gitkeep
+# Archivos de contexto local / IA
+CONTEXTO.md

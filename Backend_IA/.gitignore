@@ -1,0 +1,32 @@
+
+# Entorno virtual
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Variables de entorno
+.env
+
+# Logs
+logs/
+*.log
+
+# Base de datos y backups
+*.db
+*.sqlite3
+backups/
+
+# Node
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+
+# Sistema operativo
+.DS_Store
+Thumbs.db

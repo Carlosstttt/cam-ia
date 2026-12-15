@@ -1,0 +1,514 @@
+Project vigia {
+  database_type: 'PostgreSQL'
+  Note: '''
+  # Vigía — Sistema de Detección de Violencia, Pánico y Asistencia
+
+  Esquema simplificado en **PostgreSQL** (**12 tablas**, **12 relaciones** y **10 enums**) para el backend orquestador (TypeScript) y el microservicio de visión artificial (Python).
+
+  ## Módulos
+
+  | Grupo | Propósito |
+  |---|---|
+  | `users_and_terms` | Usuarios, roles, autenticación JWT y aceptación versionada de Términos y Condiciones |
+  | `infrastructure` | Zonas del recinto, cámaras (RTSP/webcam) y sirenas físicas Arduino (`Serial`/`Bluetooth`) con estado en vivo |
+  | `incidents_and_evidence` | Categorías de IA con umbrales, bitácora de incidentes confirmados, silenciado/revisión y evidencia privada |
+  | `alerts_and_protocols` | Contactos de emergencia, envíos de correo electrónico y protocolos operativos |
+
+  ## Convenciones
+
+  - Nombres de tablas, columnas, enums e índices en **inglés (`snake_case`)**; documentación y notas en **español**.
+  - **Borrado lógico y timestamps:** entidades configurables (`users`, `zones`, `cameras`, `sirens`, `incident_categories`, `emergency_contacts`, `protocols`) incluyen `created_at`, `updated_at` y `deleted_at` (además de `users.status = 'inactive'` / `is_active = false`) junto con `ON DELETE RESTRICT` en referencias históricas.
+  - **Reglas de borrado (`ON DELETE`):** `RESTRICT` protege el historial, `CASCADE` elimina dependientes inseparables del padre y `SET NULL` conserva registros históricos cuando una referencia opcional desaparece.
+  - Logs de desconexión de hardware/cámaras y detalles técnicos de fallos de envío de correo en archivos de log del backend (`RNF-08`), descartando tablas de métricas/latencia.
+  - Notificaciones por **correo electrónico** en esta versión (`RF-10`); vistas estadísticas (`RF-23`) definidas en PostgreSQL.
+
+  ## Enums (catálogos de valores)
+
+  | Enum | Valores | Propósito |
+  |---|---|---|
+  | `user_role` | `admin`, `operator`, `auditor` | Roles de acceso basado en permisos (`RF-21`) |
+  | `user_status` | `active`, `inactive` | Estado de la cuenta de usuario para borrado lógico |
+  | `video_source_type` | `webcam`, `rtsp` | Tipo de fuente de entrada de video (`RF-04`) |
+  | `hardware_connection_type` | `serial`, `bluetooth` | Interfaz de comunicación con Arduino (`RF-08`) |
+  | `connection_status` | `online`, `reconnecting`, `disconnected` | Estado en vivo de cámaras y sirenas (`RNF-08`, `RNF-09`, `RNF-13`) |
+  | `severity_level` | `low`, `medium`, `high`, `critical` | Nivel de gravedad de una categoría (`RF-19`) |
+  | `review_status` | `pending`, `confirmed`, `false_positive`, `system_test` | Estado de validación humana del incidente (`RF-20`) |
+  | `evidence_type` | `image`, `video`, `audio` | Tipo de archivo forense capturado (`RF-06`) |
+  | `contact_type` | `police`, `medical_brigade`, `executive`, `guard`, `other` | Clasificación de contactos de emergencia (`RF-14`) |
+  | `notification_status` | `sent`, `failed` | Resultado del despacho de correo electrónico (`RF-10`) |
+
+  ## Vistas estadísticas (`RF-23`)
+
+  | Vista | Descripción |
+  |---|---|
+  | `v_incidents_by_hour` | Total de incidentes agrupados por franja horaria (excluye `system_test`) |
+  | `v_incidents_by_category` | Total de incidentes agrupados por categoría y severidad (excluye `system_test`) |
+  | `v_false_alarm_percentage` | Porcentaje de `false_positive` sobre incidentes `confirmed` y `false_positive` |
+  '''
+}
+
+// =====================================================
+// ENUMS (listas de valores permitidos)
+// =====================================================
+
+// Roles de acceso de los usuarios en la plataforma (RF-21)
+Enum user_role {
+  admin [note: 'Administrador: configura usuarios, zonas, cámaras, sirenas, categorías, protocolos, contactos y términos legales']
+  operator [note: 'Operador: monitorea cámaras en vivo, atiende alertas, silencia alarmas y revisa o reclasifica incidentes']
+  auditor [note: 'Auditor: acceso de solo lectura para consultar historial de incidentes, evidencias y estadísticas']
+}
+
+// Estado operativo de la cuenta de usuario (borrado lógico)
+Enum user_status {
+  active [note: 'Cuenta activa: el usuario puede iniciar sesión y operar según su rol']
+  inactive [note: 'Cuenta inactiva (borrado lógico): deshabilita el acceso sin perder el historial asociado']
+}
+
+// Tipo de fuente de entrada de video para cámaras monitoreadas (RF-04)
+Enum video_source_type {
+  webcam [note: 'Cámara web USB o integrada conectada localmente al equipo (por índice o dispositivo)']
+  rtsp [note: 'Flujo de video en red mediante protocolo RTSP proveniente de cámara IP o canal de DVR/NVR']
+}
+
+// Tipo de interfaz física o inalámbrica para comunicación con Arduino (RF-08)
+Enum hardware_connection_type {
+  serial [note: 'Comunicación cableada por puerto serie USB/UART (ej. COM3 o /dev/ttyUSB0)']
+  bluetooth [note: 'Comunicación inalámbrica mediante módulo Bluetooth del microcontrolador (ej. HC-05)']
+}
+
+// Estado operativo en vivo de cámaras y sirenas en el dashboard (RNF-08, RNF-09, RNF-13)
+Enum connection_status {
+  online [note: 'Conectado y operando con normalidad (indicador verde)']
+  reconnecting [note: 'Conexión perdida temporalmente; el backend está ejecutando reintentos automáticos (indicador amarillo)']
+  disconnected [note: 'Sin conexión activa o periférico desconectado (indicador rojo)']
+}
+
+// Nivel de gravedad asignado a cada categoría de incidente (RF-19)
+Enum severity_level {
+  low [note: 'Gravedad baja: evento informativo o preventivo sin riesgo inmediato']
+  medium [note: 'Gravedad media: situación anómala que requiere seguimiento del operador (ej. conducta sospechosa o caída)']
+  high [note: 'Gravedad alta: agresión o evento de riesgo relevante que exige respuesta rápida']
+  critical [note: 'Gravedad crítica: peligro inminente o presencia de armas; activa respuesta máxima de alarma y alertas']
+}
+
+// Estado de revisión humana de un incidente confirmado por la IA (RF-20)
+Enum review_status {
+  pending [note: 'Pendiente: incidente detectado por la IA que aún no ha sido evaluado por un operador']
+  confirmed [note: 'Confirmado: el operador verificó en evidencia/video que el incidente es real']
+  false_positive [note: 'Falso positivo: la IA generó la alerta por error y no existió amenaza real']
+  system_test [note: 'Prueba del sistema: registro de simulacro o prueba técnica; se excluye de las estadísticas']
+}
+
+// Tipo de archivo forense almacenado como evidencia de un incidente (RF-06)
+Enum evidence_type {
+  image [note: 'Fotograma fijo en imagen (JPG/PNG) con anotaciones visuales del evento']
+  video [note: 'Clip corto de video del momento del incidente']
+  audio [note: 'Fragmento de audio ambiental capturado durante el incidente']
+}
+
+// Clasificación de los contactos de emergencia registrados (RF-14)
+Enum contact_type {
+  police [note: 'Policía o unidad de respuesta policial']
+  medical_brigade [note: 'Brigada médica, enfermería o servicio de ambulancia']
+  executive [note: 'Directivo o autoridad administrativa de la institución']
+  guard [note: 'Personal de guardia o seguridad física del recinto']
+  other [note: 'Otro tipo de contacto de emergencia o apoyo']
+}
+
+// Resultado del despacho de una notificación por correo electrónico (RF-10)
+Enum notification_status {
+  sent [note: 'Correo enviado y aceptado correctamente por el servidor de correo']
+  failed [note: 'Fallo al intentar enviar el correo; el detalle técnico del error se registra en los logs del backend']
+}
+
+// =====================================================
+// TABLAS
+// =====================================================
+
+// Usuarios de la plataforma (RF-21, RNF-11)
+Table users {
+  id integer [pk, increment, note: 'Identificador único autoincremental del usuario']
+  name varchar(100) [not null, note: 'Nombre completo del usuario']
+  email varchar(150) [not null, unique, note: 'Correo electrónico único usado para iniciar sesión']
+  password_hash varchar(255) [not null, note: 'Hash criptográfico de la contraseña (bcrypt o Argon2); nunca en texto plano']
+  role user_role [not null, default: 'operator', note: 'Rol de acceso asignado: admin, operator o auditor']
+  status user_status [not null, default: 'active', note: 'Estado de la cuenta: active habilita el acceso; inactive deshabilita la cuenta sin perder historial']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creación de la cuenta (con zona horaria)']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última actualización de la cuenta']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que la cuenta no ha sido eliminada']
+
+  Note: '''
+  Usuarios autenticados mediante JWT con control de acceso basado en roles (`RF-21`, `RNF-11`). Utiliza borrado lógico (`status = 'inactive'`) para conservar trazabilidad.
+
+  ### Relaciones
+  - **Entrantes (1:N):**
+    - `terms_acceptances.user_id → users.id` (`obligatoria en hija`, `ON DELETE CASCADE`): un usuario puede aceptar distintas versiones de Términos y Condiciones a lo largo del tiempo. Si el usuario se borrara físicamente, sus aceptaciones se eliminan en cascada.
+    - `incidents.silenced_by → users.id` (`opcional en hija`, `ON DELETE SET NULL`): un usuario operador puede silenciar múltiples alarmas de incidentes (`RF-12`). Si la cuenta desapareciera, el incidente conserva el registro dejando este campo en `NULL`.
+    - `incidents.reviewed_by → users.id` (`opcional en hija`, `ON DELETE SET NULL`): un usuario operador puede revisar y reclasificar múltiples incidentes (`RF-20`). Con `SET NULL` se preserva la bitácora histórica de incidentes.
+  - **Salientes:** no tiene llaves foráneas hacia otras tablas.
+  '''
+}
+
+// Términos y Condiciones versionados
+Table terms_and_conditions {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la versión legal']
+  version varchar(20) [not null, unique, note: 'Código único de versión del documento, ej. "1.0" o "2.0"']
+  title varchar(150) [not null, note: 'Título visible del documento legal']
+  content text [not null, note: 'Texto íntegro de los Términos y Condiciones publicados']
+  is_current boolean [not null, default: false, note: 'true indica la versión vigente que deben aceptar los usuarios (solo una activa a la vez)']
+  published_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de entrada en vigencia de esta versión']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creación del registro en base de datos']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última actualización (ej. al cambiar is_current)']
+
+  Note: '''
+  Versiones legales de Términos y Condiciones de Vigía. Nunca se eliminan ni sobrescriben para garantizar inmutabilidad y respaldo legal del consentimiento.
+
+  ### Relaciones
+  - **Entrantes (1:N):**
+    - `terms_acceptances.terms_id → terms_and_conditions.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): una versión puede ser aceptada por muchos usuarios. `RESTRICT` impide eliminar físicamente cualquier versión que ya tenga aceptaciones registradas.
+  - **Salientes:** no tiene llaves foráneas hacia otras tablas.
+  '''
+}
+
+// Registro de aceptación de Términos y Condiciones por usuario
+Table terms_acceptances {
+  id integer [pk, increment, note: 'Identificador único autoincremental del registro de aceptación']
+  user_id integer [not null, note: 'FK hacia users.id: usuario que registró su respuesta']
+  terms_id integer [not null, note: 'FK hacia terms_and_conditions.id: versión exacta de términos evaluada']
+  accepted boolean [not null, default: true, note: 'true si el usuario aceptó explícitamente la versión; false si rechazó o revocó']
+  accepted_at timestamptz [not null, default: `now()`, note: 'Fecha y hora exacta en que el usuario registró la aceptación']
+
+  indexes {
+    (user_id, terms_id) [unique, name: 'uq_terms_acceptances_user_terms']
+  }
+
+  Note: '''
+  Bitácora auditable que vincula a cada usuario con la versión exacta de Términos y Condiciones que aceptó. Separar esta tabla de `users` permite exigir nuevas versiones vigentes sin perder el historial de aceptaciones anteriores; el índice único `(user_id, terms_id)` evita duplicados por usuario y versión.
+
+  ### Relaciones
+  - **Salientes (N:1, obligatorias):**
+    - `user_id → users.id` (`ON DELETE CASCADE`): cada registro pertenece a un usuario; la eliminación física del usuario elimina sus registros dependientes.
+    - `terms_id → terms_and_conditions.id` (`ON DELETE RESTRICT`): cada registro apunta a una versión legal específica; prohíbe borrar versiones ya aceptadas.
+  - **Entrantes:** ninguna (tabla puente/auditoría entre `users` y `terms_and_conditions`).
+  '''
+}
+
+// Zonas físicas monitoreadas del recinto (RF-15)
+Table zones {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la zona']
+  name varchar(100) [not null, unique, note: 'Nombre único de la zona física, ej. "Patio Central" o "Entrada Principal"']
+  description varchar(255) [note: 'Descripción o referencia espacial para ubicar rápidamente la zona en el recinto']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: false marca la zona como inactiva sin perder historial']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creación de la zona']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación de la zona']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que la zona sigue vigente']
+
+  Note: '''
+  Áreas físicas del recinto mapeadas sobre el plano fijo del frontend (`RF-15`) para geolocalizar cada alerta y asociar periféricos.
+
+  ### Relaciones
+  - **Entrantes (1:N):**
+    - `cameras.zone_id → zones.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): una zona contiene una o varias cámaras; `RESTRICT` evita eliminar zonas con cámaras asociadas.
+    - `sirens.zone_id → zones.id` (`opcional en hija`, `ON DELETE SET NULL`): una zona puede tener sirenas locales asignadas; si la zona se eliminara, la sirena queda en `NULL` (sirena general).
+  - **Salientes:** no tiene llaves foráneas hacia otras tablas.
+  '''
+}
+
+// Cámaras monitoreadas por IA (RF-01, RF-04, RF-22, RNF-03, RNF-09, RNF-13)
+Table cameras {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la cámara']
+  zone_id integer [not null, note: 'FK hacia zones.id: zona física que vigila esta cámara']
+  name varchar(100) [not null, unique, note: 'Nombre identificador único de la cámara, ej. "CAM-01 Patio"']
+  source_type video_source_type [not null, note: 'Tipo de entrada de video: webcam local o flujo de red rtsp']
+  source varchar(500) [not null, note: 'Índice/dispositivo local (ej. "0") si source_type es webcam, o URL RTSP si es rtsp (cámara IP/DVR/NVR)']
+  fps integer [not null, default: 15, note: 'Tasa de cuadros por segundo configurada para análisis (validada entre 15 y 30 FPS)']
+  captures_audio boolean [not null, default: false, note: 'true si la fuente también captura flujo de audio ambiental']
+  status connection_status [not null, default: 'disconnected', note: 'Estado actual del stream en vivo: online, reconnecting o disconnected']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: false deshabilita el monitoreo de la cámara conservando su historial']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de registro de la cámara']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación de la cámara']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que la cámara sigue vigente']
+
+  checks {
+    `fps BETWEEN 15 AND 30` [name: 'chk_cameras_fps']
+  }
+
+  Note: '''
+  Fuentes de video analizadas en tiempo real por el servicio de IA en Python y visualizadas en el dashboard (`RF-01`, `RF-04`, `RF-22`, `RNF-03`). El video en vivo no se guarda en la base de datos.
+
+  ### Relaciones
+  - **Salientes (N:1, obligatoria):**
+    - `zone_id → zones.id` (`ON DELETE RESTRICT`): toda cámara debe pertenecer a una zona física para ubicar el origen de las alertas en el plano (`RF-15`).
+  - **Entrantes (1:N):**
+    - `incidents.camera_id → cameras.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): una cámara puede generar múltiples incidentes; `RESTRICT` impide borrar cámaras con historial (se usa `is_active = false`).
+  '''
+}
+
+// Sirenas o parlantes físicos Arduino (RF-08, RF-12, RNF-08, RNF-09, RNF-13)
+Table sirens {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la sirena']
+  zone_id integer [note: 'FK opcional hacia zones.id: zona donde suena; NULL indica sirena general para todo el recinto']
+  name varchar(100) [not null, unique, note: 'Nombre único del dispositivo físico, ej. "Sirena Central Arduino"']
+  connection_type hardware_connection_type [not null, note: 'Medio de comunicación con el Arduino: serial o bluetooth']
+  port varchar(50) [note: 'Puerto serie cuando connection_type es serial (o COM virtual de Bluetooth), ej. COM3 o /dev/ttyUSB0']
+  bluetooth_address varchar(17) [note: 'Dirección MAC Bluetooth (17 caracteres, ej. 98:D3:31:F5:2A:10) cuando connection_type es bluetooth; NULL si es serial']
+  status connection_status [not null, default: 'disconnected', note: 'Estado de conexión del hardware en vivo (online, reconnecting o disconnected); fallos detallados en logs del backend']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: false deshabilita el envío de órdenes a esta sirena']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de registro de la sirena']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación de la sirena']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que la sirena sigue vigente']
+
+  Note: '''
+  Sirenas o parlantes físicos accionados por microcontrolador Arduino vía puerto serie o Bluetooth (`RF-08`, `RF-12`). Las fallas detalladas de hardware se registran en los logs del backend (`RNF-08`).
+
+  ### Relaciones
+  - **Salientes (N:1, opcional):**
+    - `zone_id → zones.id` (`ON DELETE SET NULL`): si tiene un `zone_id`, la sirena es local de esa zona; si es `NULL`, actúa como sirena general para cualquier incidente del recinto (útil cuando hay una sola sirena central).
+  - **Entrantes:** no es referenciada por otras tablas.
+  '''
+}
+
+// Categorías de incidentes detectables por IA (RF-03, RF-05, RF-07, RF-19)
+Table incident_categories {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la categoría']
+  code varchar(40) [not null, unique, note: 'Código técnico único usado por el motor de IA, ej. PHYSICAL_ASSAULT']
+  name varchar(100) [not null, note: 'Nombre legible de la categoría mostrado en la interfaz web']
+  severity_level severity_level [not null, note: 'Nivel de criticidad asociado: low, medium, high o critical']
+  confidence_threshold numeric(3,2) [not null, default: 0.75, note: 'Umbral mínimo de confianza de la IA (0.00 a 1.00, por defecto 0.75 = 75 %) para confirmar alerta']
+  persistence_ms integer [not null, default: 1000, note: 'Duración mínima en milisegundos que debe mantenerse el patrón antes de confirmar el incidente (por defecto 1000 ms = 1 s)']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: false desactiva la categoría sin afectar incidentes pasados']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creación de la categoría']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación de la categoría']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que la categoría sigue vigente']
+
+  checks {
+    `confidence_threshold BETWEEN 0 AND 1` [name: 'chk_categories_threshold']
+  }
+
+  Note: '''
+  Catálogo parametrizable de amenazas que la IA puede clasificar, con sus umbrales de confianza y persistencia temporal para filtrar falsos positivos (`RF-05`, `RF-07`, `RF-19`).
+
+  ### Relaciones
+  - **Entrantes (1:N):**
+    - `incidents.category_id → incident_categories.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): cada incidente registrado se clasifica en una categoría; `RESTRICT` evita eliminar categorías que ya tienen incidentes históricos.
+    - `protocols.category_id → incident_categories.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): cada categoría puede tener protocolos asociados (se usa `N:1` junto con `is_active` para conservar versiones anteriores sin conflicto de unicidad).
+  - **Salientes:** no tiene llaves foráneas hacia otras tablas.
+  '''
+}
+
+// Bitácora de incidentes confirmados (RF-02, RF-09, RF-12, RF-18, RF-20)
+Table incidents {
+  id integer [pk, increment, note: 'Identificador único autoincremental del incidente']
+  camera_id integer [not null, note: 'FK hacia cameras.id: cámara que detectó el evento']
+  category_id integer [not null, note: 'FK hacia incident_categories.id: tipo de incidente detectado o reclasificado']
+  confidence numeric(5,4) [not null, note: 'Puntuación de confianza entregada por la IA al confirmar (0.0000 a 1.0000)']
+  occurred_at timestamptz [not null, default: `now()`, note: 'Fecha y hora exacta en que se confirmó el incidente']
+  alarm_active boolean [not null, default: true, note: 'true mientras la alarma web/física asociada siga activa; false tras silenciarla']
+  silenced_by integer [note: 'FK opcional hacia users.id: operador que silenció la alarma manualmente']
+  silenced_at timestamptz [note: 'Fecha y hora en que se silenció la alarma; NULL si sigue activa']
+  review_status review_status [not null, default: 'pending', note: 'Estado de validación humana: pending, confirmed, false_positive o system_test']
+  reviewed_by integer [note: 'FK opcional hacia users.id: operador que realizó la validación o reclasificación']
+  reviewed_at timestamptz [note: 'Fecha y hora de la revisión humana; NULL mientras siga pending']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se insertó el incidente en base de datos']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última actualización (ej. al silenciar alarma o revisar)']
+
+  checks {
+    `confidence BETWEEN 0 AND 1` [name: 'chk_incidents_confidence']
+  }
+
+  indexes {
+    occurred_at [name: 'idx_incidents_occurred_at']
+  }
+
+  Note: '''
+  **Tabla central del sistema.** Registra cada incidente confirmado por la IA (cuando supera el umbral y persistencia), el estado de su alarma única en el MVP, su silenciado y su revisión humana (`RF-02`, `RF-09`, `RF-12`, `RF-18`, `RF-20`).
+
+  ### Relaciones
+  - **Salientes (N:1):**
+    - `camera_id → cameras.id` (`obligatoria`, `ON DELETE RESTRICT`): identifica qué cámara captó el incidente (y permite deducir la zona).
+    - `category_id → incident_categories.id` (`obligatoria`, `ON DELETE RESTRICT`): define la clasificación del incidente y su severidad.
+    - `silenced_by → users.id` (`opcional`, `ON DELETE SET NULL`): permanece en `NULL` mientras la alarma está activa; guarda el operador que la detuvo (`RF-12`).
+    - `reviewed_by → users.id` (`opcional`, `ON DELETE SET NULL`): permanece en `NULL` mientras está `pending`; guarda el operador que validó el evento (`RF-20`).
+  - **Entrantes (1:N):**
+    - `evidence.incident_id → incidents.id` (`obligatoria en hija`, `ON DELETE RESTRICT`): un incidente respalda una o varias capturas/clips forenses; `RESTRICT` impide borrar el incidente si tiene evidencia asociada.
+    - `notifications.incident_id → incidents.id` (`obligatoria en hija`, `ON DELETE CASCADE`): un incidente genera uno o varios envíos de correo electrónico a los contactos configurados.
+  '''
+}
+
+// Evidencia forense de los incidentes (RF-06, RNF-10, RNF-12)
+Table evidence {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la evidencia']
+  incident_id integer [not null, note: 'FK hacia incidents.id: incidente al que respalda este archivo']
+  type evidence_type [not null, note: 'Formato del archivo de respaldo: image, video o audio']
+  file_path varchar(500) [not null, unique, note: 'Ruta única en directorio privado del servidor; accesible solo con rol autorizado']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se registró tras la escritura síncrona en disco']
+
+  Note: '''
+  Archivos de evidencia forense (imágenes con delimitación visual, clips cortos o audio) escritos de forma síncrona en almacenamiento privado (`RF-06`, `RNF-10`, `RNF-12`).
+
+  ### Relaciones
+  - **Salientes (N:1, obligatoria):**
+    - `incident_id → incidents.id` (`ON DELETE RESTRICT`): vincula cada archivo multimedia con su incidente origen; `RESTRICT` protege la integridad forense prohibiendo borrar incidentes con evidencia registrada.
+  - **Entrantes:** no es referenciada por otras tablas.
+  '''
+}
+
+// Contactos de emergencia para alertas por correo (RF-10, RF-14)
+Table emergency_contacts {
+  id integer [pk, increment, note: 'Identificador único autoincremental del contacto']
+  name varchar(150) [not null, note: 'Nombre de la persona, entidad o institución de emergencia']
+  type contact_type [not null, note: 'Categoría del contacto: police, medical_brigade, executive, guard u other']
+  phone varchar(20) [note: 'Número telefónico opcional de referencia o contacto directo']
+  email varchar(150) [note: 'Correo electrónico donde recibe alertas automáticas (opcional si solo es contacto telefónico)']
+  receives_email boolean [not null, default: true, note: 'true habilita el envío automático de correos ante incidentes']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: false deshabilita el contacto sin borrar su historial']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de registro del contacto']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación del contacto']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que el contacto sigue vigente']
+
+  Note: '''
+  Agenda administrativa de contactos de emergencia (`RF-14`) utilizados para el despacho automático de alertas por correo electrónico (`RF-10`).
+
+  ### Relaciones
+  - **Entrantes (1:N):**
+    - `notifications.contact_id → emergency_contacts.id` (`opcional en hija`, `ON DELETE SET NULL`): un contacto puede recibir múltiples notificaciones a lo largo del tiempo. `SET NULL` conserva el registro en `notifications` (con `recipient_email`) aunque el contacto se elimine después.
+  - **Salientes:** no tiene llaves foráneas hacia otras tablas.
+  '''
+}
+
+// Bitácora de envío de notificaciones por correo (RF-10)
+Table notifications {
+  id integer [pk, increment, note: 'Identificador único autoincremental de la notificación']
+  incident_id integer [not null, note: 'FK hacia incidents.id: incidente que originó el envío del correo']
+  contact_id integer [note: 'FK opcional hacia emergency_contacts.id: contacto destinatario en el momento del envío']
+  recipient_email varchar(150) [not null, note: 'Copia del correo destinatario al momento del envío (conserva trazabilidad aunque el contacto cambie)']
+  status notification_status [not null, note: 'Resultado del despacho: sent (enviado) o failed (fallido; detalle técnico en logs del backend)']
+  sent_at timestamptz [not null, default: `now()`, note: 'Fecha y hora en que se ejecutó el envío del correo']
+
+  indexes {
+    incident_id [name: 'idx_notifications_incident']
+  }
+
+  Note: '''
+  Registro histórico de alertas por correo electrónico enviadas por cada incidente en el MVP (`RF-10`, sin cola de reintentos en esta versión).
+
+  ### Relaciones
+  - **Salientes (N:1):**
+    - `incident_id → incidents.id` (`obligatoria`, `ON DELETE CASCADE`): todo envío corresponde a un incidente; si el incidente desaparece (ej. limpieza de pruebas), sus notificaciones dependientes se borran en cascada.
+    - `contact_id → emergency_contacts.id` (`opcional`, `ON DELETE SET NULL`): referencia al contacto de la agenda; puede ser `NULL` preservando siempre el correo exacto en `recipient_email`.
+  - **Entrantes:** no es referenciada por otras tablas.
+  '''
+}
+
+// Protocolos de respuesta operativa (RF-13, RF-16)
+Table protocols {
+  id integer [pk, increment, note: 'Identificador único autoincremental del protocolo']
+  category_id integer [not null, note: 'FK hacia incident_categories.id: categoría de incidente a la que aplica este protocolo']
+  title varchar(150) [not null, note: 'Título descriptivo del procedimiento operativo estándar']
+  steps text [not null, note: 'Pasos detallados de acción inmediata que debe seguir el equipo de seguridad']
+  is_active boolean [not null, default: true, note: 'Borrado lógico: permite reemplazar protocolos conservando versiones anteriores inactivas']
+  created_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de creación del protocolo']
+  updated_at timestamptz [not null, default: `now()`, note: 'Fecha y hora de la última modificación del protocolo']
+  deleted_at timestamptz [note: 'Marca de tiempo del borrado lógico; NULL indica que el protocolo no ha sido eliminado']
+
+  Note: '''
+  Procedimientos operativos estándar mostrados al operador durante una emergencia (`RF-13`) y consultados como contexto por el asistente/chatbot (`RF-16`).
+
+  ### Relaciones
+  - **Salientes (N:1, obligatoria):**
+    - `category_id → incident_categories.id` (`ON DELETE RESTRICT`): asocia cada protocolo con una categoría de amenaza. Se modela como `N:1` (en lugar de `1:1`) junto con `is_active` para poder versionar o actualizar protocolos sin perder el historial anterior ni violar restricciones de unicidad.
+  - **Entrantes:** no es referenciada por otras tablas.
+  '''
+}
+
+// =====================================================
+// RELACIONES (reglas explícitas para borrado lógico seguro)
+// =====================================================
+
+Ref: terms_acceptances.user_id > users.id [delete: cascade]
+Ref: terms_acceptances.terms_id > terms_and_conditions.id [delete: restrict]
+
+Ref: cameras.zone_id > zones.id [delete: restrict]
+Ref: sirens.zone_id > zones.id [delete: set null]
+
+Ref: incidents.camera_id > cameras.id [delete: restrict]
+Ref: incidents.category_id > incident_categories.id [delete: restrict]
+Ref: incidents.silenced_by > users.id [delete: set null]
+Ref: incidents.reviewed_by > users.id [delete: set null]
+
+Ref: evidence.incident_id > incidents.id [delete: restrict]
+
+Ref: notifications.incident_id > incidents.id [delete: cascade]
+Ref: notifications.contact_id > emergency_contacts.id [delete: set null]
+
+Ref: protocols.category_id > incident_categories.id [delete: restrict]
+
+// =====================================================
+// GRUPOS DE TABLAS (módulos del diagrama)
+// =====================================================
+
+TableGroup users_and_terms [color: #6A1B9A] {
+  users
+  terms_and_conditions
+  terms_acceptances
+
+  Note: 'Control de acceso basado en roles (RF-21), autenticación JWT (RNF-11) y versionamiento auditable de Términos y Condiciones.'
+}
+
+TableGroup infrastructure [color: #1565C0] {
+  zones
+  cameras
+  sirens
+
+  Note: 'Zonas físicas del recinto (RF-15), fuentes de video monitoreadas por IA (RF-01, RF-04, RF-22) y sirenas Arduino serie/Bluetooth (RF-08).'
+}
+
+TableGroup incidents_and_evidence [color: #C62828] {
+  incident_categories
+  incidents
+  evidence
+
+  Note: 'Núcleo de detección: categorías con umbrales (RF-05, RF-07, RF-19), bitácora de incidentes con silenciado/revisión (RF-12, RF-18, RF-20) y evidencia forense privada (RF-06, RNF-10, RNF-12).'
+}
+
+TableGroup alerts_and_protocols [color: #2E7D32] {
+  emergency_contacts
+  notifications
+  protocols
+
+  Note: 'Agenda de contactos de emergencia (RF-14), bitácora de correos enviados (RF-10) y protocolos operativos estándar (RF-13, RF-16).'
+}
+
+// =====================================================
+// DATOS INICIALES (semilla de categorías de incidentes)
+// =====================================================
+
+records incident_categories(
+  code,
+  name,
+  severity_level,
+  confidence_threshold,
+  persistence_ms
+) {
+  'PHYSICAL_ASSAULT', 'Agresión física', 'high', 0.75, 1000
+  'ARMED_ASSAULT', 'Agresión armada', 'critical', 0.75, 500
+  'WEAPON_DETECTED', 'Arma detectada', 'critical', 0.75, 500
+  'SUSPICIOUS_BEHAVIOR', 'Conducta sospechosa', 'medium', 0.80, 2000
+  'ACCIDENTAL_FALL', 'Caída accidental', 'medium', 0.75, 2000
+}
+
+// =====================================================
+// VISTAS ESTADÍSTICAS (RF-23)
+// =====================================================
+
+// v_incidents_by_hour
+// Total de incidentes agrupados por franja horaria.
+// Excluye los incidentes marcados como system_test.
+
+// v_incidents_by_category
+// Total de incidentes agrupados por categoría y nivel de severidad.
+// Excluye los incidentes marcados como system_test.
+
+// v_false_alarm_percentage
+// Calcula el porcentaje de false_positive respecto al total de
+// incidentes confirmed y false_positive.
