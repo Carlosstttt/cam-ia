@@ -45,9 +45,15 @@ def get_ai_status(
         camaras_con_analisis_activo=list(ai_pipeline.enabled_camera_ids),
         metricas={
             "umbral_confianza": settings.CONFIDENCE_THRESHOLD,
+            "umbral_confianza_armas": settings.WEAPON_CONFIDENCE_THRESHOLD,
+            "pose_min_confianza": settings.POSE_MIN_CONFIDENCE,
+            "frames_persistencia": settings.AI_PERSISTENCE_FRAMES,
+            "ai_frame_skip": settings.AI_FRAME_SKIP,
+            "stream_max_width": settings.STREAM_FRAME_WIDTH,
+            "stream_jpeg_quality": settings.STREAM_JPEG_QUALITY,
             "tiempo_confirmacion_caida_s": settings.FALL_CONFIRMATION_SECONDS,
             "tiempo_umbral_inmovilidad_s": settings.INACTIVITY_THRESHOLD_SECONDS,
-            "tiempo_enfriamiento_alertas_s": settings.ALERT_COOLDOWN_SECONDS
+            "tiempo_enfriamiento_alertas_s": settings.ALERT_COOLDOWN_SECONDS,
         }
     )
 
@@ -294,6 +300,8 @@ def enable_camera_ai(
     # Registrar el callback en el procesador de stream si está corriendo
     processor = camera_manager.get_processor(camera_id)
     if processor:
+        processor.clear_ai_callbacks()
+
         def _ai_callback(frame: np.ndarray, cid: int):
             analysis = ai_pipeline.process_frame(frame, camera_id=cid)
             if analysis.senales_riesgo:
@@ -303,6 +311,7 @@ def enable_camera_ai(
                     frame=frame,
                     analysis=analysis,
                 )
+            return analysis
 
         processor.register_ai_callback(_ai_callback)
 
@@ -322,6 +331,9 @@ def disable_camera_ai(
 ):
     CameraService(db).get_by_id(camera_id)
     ai_pipeline.disable_camera(camera_id)
+    processor = camera_manager.get_processor(camera_id)
+    if processor:
+        processor.clear_ai_callbacks()
     return {"message": f"Análisis de Inteligencia Artificial desactivado para cámara {camera_id}."}
 
 

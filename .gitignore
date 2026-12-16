@@ -15,4 +15,4 @@ storage/videos/*
 storage/audio/*
 !storage/**/.gitkeep
 # Archivos de contexto local / IA
-CONTEXTO.md
+CONTEXTO.mdBackend_IA/storage/

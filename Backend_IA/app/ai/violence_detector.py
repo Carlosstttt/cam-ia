@@ -1,11 +1,13 @@
 """
-Módulo de Detección de Posibles Peleas, Agresiones y Forcejeos.
-RF-05: Interfaz para modelos de reconocimiento de acciones en video (SlowFast, VideoMAE)
-y detector heurístico experimental claramente identificado.
+Módulo de Detección de Posibles Peleas, Agresiones y Forcejeos con Persistencia Temporal.
+RF-05: Requiere proximidad física real (IoU calibrado) + cinemática agresiva sostenida
+durante al menos AI_PERSISTENCE_FRAMES (6-8 frames continuos) para eliminar falsos positivos.
 """
+import time
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 import numpy as np
+from app.core.config import settings
 
 
 class IViolenceActionModel(ABC):
@@ -13,16 +15,25 @@ class IViolenceActionModel(ABC):
 
     @abstractmethod
     def predict(self, frame_sequence: List[np.ndarray]) -> Dict[str, Any]:
-        """
-        Recibe una secuencia temporal de fotogramas y devuelve la probabilidad de violencia.
-        Retorna: { 'detected': bool, 'confidence': float, 'action_label': str }
-        """
         pass
 
 
 class ViolenceDetector:
-    def __init__(self):
+    def __init__(
+        self,
+        iou_threshold: Optional[float] = None,
+        min_consecutive_frames: Optional[int] = None,
+    ):
         self._custom_model: Optional[IViolenceActionModel] = None
+        self.iou_threshold = (
+            iou_threshold if iou_threshold is not None else float(settings.VIOLENCE_IOU_THRESHOLD)
+        )
+        self.min_consecutive_frames = max(
+            1,
+            min_consecutive_frames if min_consecutive_frames is not None else settings.AI_PERSISTENCE_FRAMES,
+        )
+        # Racha por cámara: { cam_key: { "streak": int, "last_t": float } }
+        self._streaks: Dict[int, Dict[str, Any]] = {}
 
     def register_custom_action_model(self, model: IViolenceActionModel):
         """Permite conectar un modelo de Deep Learning entrenado para detección de violencia."""
@@ -31,53 +42,79 @@ class ViolenceDetector:
     def analyze(
         self,
         persons: List[Dict[str, Any]],
-        movement_signals: List[Dict[str, Any]]
+        movement_signals: List[Dict[str, Any]],
+        camera_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Analiza si existe un posible forcejeo o pelea entre 2 o más personas presentes.
-        Si no hay un modelo neuronal acoplado, utiliza el detector heurístico experimental.
+        Analiza si existe un forcejeo o agresión sostenida entre 2 o más personas presentes.
         """
-        # Si existe un modelo entrenado registrado, usarlo
         if self._custom_model is not None:
             return self._custom_model.predict([])
 
-        # Detector Heurístico Experimental
+        cam_key = camera_id if camera_id is not None else 0
+        now = time.time()
+        state = self._streaks.setdefault(cam_key, {"streak": 0, "last_t": now})
+
+        if now - state["last_t"] > 2.0:
+            state["streak"] = 0
+        state["last_t"] = now
+
         if len(persons) < 2:
+            state["streak"] = 0
             return {
                 "detected": False,
                 "confidence": 0.0,
                 "is_heuristic": True,
-                "details": "Menos de 2 personas en escena; no aplica forcejeo interpersonal."
+                "details": "Menos de 2 personas en escena; no aplica forcejeo interpersonal.",
             }
 
-        # Evaluar proximidad física y solapamiento de bounding boxes
+        max_iou = 0.0
         close_interactions = 0
         for i in range(len(persons)):
             for j in range(i + 1, len(persons)):
-                b1 = persons[i]["box"]
-                b2 = persons[j]["box"]
-
-                iou = self._calculate_iou(b1, b2)
-                # Si hay solapamiento significativo de cuerpos (forcejeo/contacto directo)
-                if iou > 0.12:
+                iou = self._calculate_iou(persons[i]["box"], persons[j]["box"])
+                if iou > max_iou:
+                    max_iou = iou
+                if iou >= self.iou_threshold:
                     close_interactions += 1
 
-        # Evaluar si coincide con movimientos bruscos activos
-        has_abrupt_movement = any(m.get("detectado", False) for m in movement_signals)
+        # Verificar movimiento agresivo real (corrige clave 'detected' vs 'detectado')
+        has_abrupt_movement = any(
+            bool(m.get("detected") or m.get("instant_trigger") or m.get("detectado"))
+            for m in movement_signals
+        )
 
         if close_interactions >= 1 and has_abrupt_movement:
+            state["streak"] += 1
+            if state["streak"] >= self.min_consecutive_frames:
+                confidence = round(
+                    min(0.94, max(settings.CONFIDENCE_THRESHOLD, 0.74 + min(0.18, max_iou * 0.4))),
+                    2,
+                )
+                return {
+                    "detected": True,
+                    "confidence": confidence,
+                    "is_heuristic": True,
+                    "details": (
+                        f"Posible agresión / forcejeo sostenido durante {state['streak']} frames "
+                        f"(IoU={max_iou:.2f} + movimiento brusco simultáneo)."
+                    ),
+                }
             return {
-                "detected": True,
-                "confidence": 0.65,
+                "detected": False,
+                "confidence": 0.0,
                 "is_heuristic": True,
-                "details": "Posible agresión / forcejeo detectado mediante análisis heurístico experimental (Contacto físico estrecho y movimiento brusco simultáneo)."
+                "details": (
+                    f"Interacción física en evaluación ({state['streak']}/{self.min_consecutive_frames} frames)."
+                ),
             }
 
+        state["streak"] = 0
         return {
             "detected": False,
             "confidence": 0.0,
             "is_heuristic": True,
-            "details": "Distanciamiento normal o ausencia de movimientos agresivos."
+            "details": "Distanciamiento normal o ausencia de movimientos agresivos.",
         }
 
     def _calculate_iou(self, b1: Dict[str, Any], b2: Dict[str, Any]) -> float:

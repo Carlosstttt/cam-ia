@@ -48,6 +48,7 @@ SIGNAL_TO_CATEGORY_CODE: Dict[str, str] = {
 _cooldown_lock = threading.Lock()
 _last_alert_time: Dict[Tuple[int, int], float] = {}
 _first_seen_time: Dict[Tuple[int, int], float] = {}
+_last_seen_time: Dict[Tuple[int, int], float] = {}
 
 
 def _to_incident_response(inc: Incident) -> IncidentResponse:
@@ -391,7 +392,11 @@ class IncidentService:
                 if not category:
                     continue
 
-                if sig.confianza < float(category.confidence_threshold):
+                effective_threshold = max(
+                    float(category.confidence_threshold),
+                    float(settings.CONFIDENCE_THRESHOLD),
+                )
+                if sig.confianza < effective_threshold:
                     continue
 
                 key = (camera_id, category.id)
@@ -399,6 +404,12 @@ class IncidentService:
                     last_alert = _last_alert_time.get(key, 0.0)
                     if now - last_alert < settings.ALERT_COOLDOWN_SECONDS:
                         continue
+
+                    # Si hubo un hueco > 2.5s sin señal, reiniciar ventana para evitar falsos acumulados
+                    prev_seen = _last_seen_time.get(key, 0.0)
+                    if prev_seen and (now - prev_seen) > 2.5:
+                        _first_seen_time.pop(key, None)
+                    _last_seen_time[key] = now
 
                     first_seen = _first_seen_time.get(key)
                     if first_seen is None:
@@ -412,6 +423,7 @@ class IncidentService:
                     # Confirmado: actualizar cooldown y limpiar ventana
                     _last_alert_time[key] = now
                     _first_seen_time.pop(key, None)
+                    _last_seen_time.pop(key, None)
 
                 resp = service.register_incident_with_actions(
                     camera_id=camera_id,

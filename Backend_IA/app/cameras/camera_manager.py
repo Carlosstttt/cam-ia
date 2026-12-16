@@ -6,6 +6,7 @@ import time
 import cv2
 import numpy as np
 
+from app.core.config import settings
 from app.models.enums import ConnectionStatus, VideoSourceType
 from app.cameras.stream_processor import StreamProcessor
 from app.core.database import SessionLocal
@@ -96,33 +97,47 @@ class CameraManager:
         }
 
     def generate_placeholder_frame(self, text: str = "SIN SENAL") -> bytes:
-        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        w = max(320, int(settings.STREAM_FRAME_WIDTH))
+        h = max(240, int(settings.STREAM_FRAME_HEIGHT))
+        img = np.zeros((h, w, 3), dtype=np.uint8)
         font = cv2.FONT_HERSHEY_SIMPLEX
-        cv2.putText(img, text, (180, 240), font, 1.2, (0, 0, 255), 3, cv2.LINE_AA)
-        cv2.putText(img, time.strftime("%Y-%m-%d %H:%M:%S"), (190, 290), font, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
-        _, buffer = cv2.imencode('.jpg', img)
+        cv2.putText(img, text, (int(w * 0.28), int(h * 0.5)), font, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
+        cv2.putText(img, time.strftime("%Y-%m-%d %H:%M:%S"), (int(w * 0.30), int(h * 0.6)), font, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
+        quality = max(60, min(85, int(settings.STREAM_JPEG_QUALITY)))
+        _, buffer = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, quality])
         return buffer.tobytes()
 
     def generate_mjpeg_stream(self, camera_id: int, max_frames: Optional[int] = None) -> Generator[bytes, None, None]:
         frames_sent = 0
+        last_seq = -1
+        last_sent_ts = 0.0
+
         while True:
             if max_frames is not None and frames_sent >= max_frames:
                 break
 
             processor = self._processors.get(camera_id)
             if processor and processor._running:
-                frame_bytes = processor.get_last_frame_jpeg()
+                frame_bytes, seq = processor.get_last_frame_with_seq()
                 if frame_bytes is None:
                     frame_bytes = self.generate_placeholder_frame("CONECTANDO...")
+                elif seq == last_seq and (time.time() - last_sent_ts) < 0.25:
+                    time.sleep(0.015)
+                    continue
+                else:
+                    last_seq = seq
+                sleep_interval = max(0.015, min(0.06, processor.frame_delay * 0.6))
             else:
                 frame_bytes = self.generate_placeholder_frame("CAMARA INACTIVA")
+                sleep_interval = 0.25
 
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
             )
             frames_sent += 1
-            time.sleep(0.04)
+            last_sent_ts = time.time()
+            time.sleep(sleep_interval)
 
 
 camera_manager = CameraManager()

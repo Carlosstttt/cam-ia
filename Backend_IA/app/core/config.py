@@ -55,12 +55,25 @@ class Settings(BaseSettings):
     EVIDENCE_RETENTION_DAYS: int = 30
     CLIP_DURATION_SECONDS: int = 4
 
-    # Parámetros de IA
-    CONFIDENCE_THRESHOLD: float = 0.50
+    # Parámetros de Video y Streaming (optimización CPU / baja latencia)
+    STREAM_FRAME_WIDTH: int = 640
+    STREAM_FRAME_HEIGHT: int = 480
+    STREAM_JPEG_QUALITY: int = 72
+    AI_FRAME_SKIP: int = 3
+
+    # Parámetros de IA y Calibración Anti Falsos Positivos
+    CONFIDENCE_THRESHOLD: float = 0.72
+    WEAPON_CONFIDENCE_THRESHOLD: float = 0.78
+    POSE_MIN_CONFIDENCE: float = 0.65
+    AI_PERSISTENCE_FRAMES: int = 7
+    MOVEMENT_VELOCITY_THRESHOLD: float = 2.8
+    MOVEMENT_WRIST_VELOCITY_THRESHOLD: float = 4.2
+    MOVEMENT_ACCELERATION_THRESHOLD: float = 12.0
+    VIOLENCE_IOU_THRESHOLD: float = 0.22
     DEVICE: str = "cpu"
-    FALL_CONFIRMATION_SECONDS: float = 1.5
-    INACTIVITY_THRESHOLD_SECONDS: float = 5.0
-    ALERT_COOLDOWN_SECONDS: float = 10.0
+    FALL_CONFIRMATION_SECONDS: float = 2.0
+    INACTIVITY_THRESHOLD_SECONDS: float = 8.0
+    ALERT_COOLDOWN_SECONDS: float = 15.0
 
     # Notificaciones por Correo Electrónico (SMTP)
     EMAIL_NOTIFICATIONS_ENABLED: bool = False

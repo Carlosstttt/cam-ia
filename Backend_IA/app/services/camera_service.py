@@ -213,7 +213,9 @@ class CameraService:
                         frame=frame,
                         analysis=analysis,
                     )
+                return analysis
 
+            processor.clear_ai_callbacks()
             processor.register_ai_callback(_auto_ai_callback)
 
         AuditService.log_event(
